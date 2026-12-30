@@ -1,0 +1,166 @@
+"""Base de datos: SQLite en tu computadora y Postgres (Neon) en internet."""
+import sqlite3
+from contextlib import contextmanager
+
+from flask import current_app, g
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS movies(
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN('movie','series')),
+  status TEXT NOT NULL CHECK(status IN('now','soon','archived')),
+  source TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  original_title TEXT NOT NULL DEFAULT '',
+  overview TEXT NOT NULL DEFAULT '',
+  genres TEXT NOT NULL DEFAULT '',
+  director TEXT NOT NULL DEFAULT '',
+  cast_names TEXT NOT NULL DEFAULT '',
+  runtime INTEGER,
+  score REAL,
+  release_date TEXT NOT NULL DEFAULT '',
+  poster TEXT NOT NULL DEFAULT '',
+  backdrop TEXT NOT NULL DEFAULT '',
+  trailer TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS showtimes(
+  id INTEGER PRIMARY KEY,
+  movie_id TEXT NOT NULL REFERENCES movies(id),
+  day TEXT NOT NULL,
+  block INTEGER NOT NULL,
+  room INTEGER NOT NULL,
+  starts_at TEXT NOT NULL,
+  format TEXT NOT NULL,
+  language TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  UNIQUE(room, day, block),
+  UNIQUE(movie_id, day, block)
+);
+CREATE TABLE IF NOT EXISTS orders(
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  showtime_id INTEGER NOT NULL REFERENCES showtimes(id),
+  request_key TEXT NOT NULL,
+  seats TEXT NOT NULL,
+  snacks TEXT NOT NULL DEFAULT '[]',
+  tickets_cents INTEGER NOT NULL,
+  snacks_cents INTEGER NOT NULL,
+  fee_cents INTEGER NOT NULL,
+  total_cents INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN('paid','refunded')),
+  payment_ref TEXT NOT NULL,
+  card_brand TEXT NOT NULL,
+  card_last4 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(user_id, request_key)
+);
+-- La clave primaria impide vender el mismo asiento dos veces.
+CREATE TABLE IF NOT EXISTS seats(
+  showtime_id INTEGER NOT NULL REFERENCES showtimes(id),
+  seat TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  order_id INTEGER REFERENCES orders(id),
+  hold_until TEXT,
+  PRIMARY KEY(showtime_id, seat)
+);
+CREATE TABLE IF NOT EXISTS favorites(
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  movie_id TEXT NOT NULL REFERENCES movies(id),
+  PRIMARY KEY(user_id, movie_id)
+);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS login_fails(key TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_login_fails ON login_fails(key);
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+"""
+
+
+LOCK_ID = 727001
+
+
+class Postgres:
+    """Da a Postgres la misma forma de uso que tiene sqlite3 en este proyecto."""
+
+    def __init__(self, url):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        # prepare_threshold=None: el agrupador de conexiones de Neon lo necesita.
+        self.con = psycopg.connect(
+            url, autocommit=True, row_factory=dict_row, prepare_threshold=None, connect_timeout=10
+        )
+
+    def execute(self, sql, args=()):
+        return self.con.execute(sql.replace("?", "%s"), args or None)
+
+    def executemany(self, sql, rows):
+        with self.con.cursor() as cur:
+            cur.executemany(sql.replace("?", "%s"), rows)
+
+    def close(self):
+        self.con.close()
+
+
+def is_postgres(path):
+    return path.startswith(("postgres://", "postgresql://"))
+
+
+def connect(path):
+    if is_postgres(path):
+        return Postgres(path)
+    # isolation_level=None: las transacciones se abren solo donde se piden.
+    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+
+def get_db():
+    if "db" not in g:
+        g.db = connect(current_app.config["DATABASE"])
+    return g.db
+
+
+def close_db(_exc=None):
+    con = g.pop("db", None)
+    if con is not None:
+        con.close()
+
+
+@contextmanager
+def transaction(con):
+    """Reserva la escritura desde el inicio, así dos compras no se cruzan."""
+    postgres = isinstance(con, Postgres)
+    con.execute("BEGIN" if postgres else "BEGIN IMMEDIATE")
+    try:
+        if postgres:
+            # Equivale a BEGIN IMMEDIATE: las escrituras pasan de una en una.
+            con.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_ID,))
+        yield con
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    con.execute("COMMIT")
+
+
+def init_db(path):
+    con = connect(path)
+    try:
+        if isinstance(con, Postgres):
+            with transaction(con):
+                con.execute(SCHEMA.replace(
+                    "id INTEGER PRIMARY KEY", "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+                ).replace("at INTEGER", "at BIGINT"))
+        else:
+            con.executescript(SCHEMA)
+    finally:
+        con.close()
