@@ -1,0 +1,8 @@
+# Entorno y archivos generados
+.venv/
+__pycache__/
+*.pyc
+
+# Datos privados: cuentas, compras y claves
+instance/
+.env
